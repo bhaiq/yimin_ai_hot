@@ -2831,19 +2831,13 @@ function renderPeerDailyContent() {
   if (state.peerDailyLoading) {
     return '<p class="empty">正在加载同行日报…</p>';
   }
-  if (state.peerDailyError) {
-    return `<p class="empty">${escapeHtml(state.peerDailyError)}</p>`;
-  }
   const report = state.peerDailyReport;
-  if (!report?.html) {
-    return '<p class="empty">该日期尚未生成同行日报。</p>';
-  }
   const history = state.peerDailyHistory.length
     ? `<div class="peer-daily-history" aria-label="历史同行日报">
         ${state.peerDailyHistory.map((item) => `
           <button
             type="button"
-            class="${item.date === report.date ? "active" : ""}"
+            class="${item.date === report?.date ? "active" : ""}"
             data-peer-daily-date="${escapeAttr(item.date)}"
           >
             <strong>${escapeHtml(item.date)}</strong>
@@ -2852,6 +2846,9 @@ function renderPeerDailyContent() {
         `).join("")}
       </div>`
     : "";
+  if (state.peerDailyError || !report?.html) {
+    return `<p class="empty">${escapeHtml(state.peerDailyError || "该日期尚未生成同行日报。")}</p>${history}`;
+  }
   return `
     <div class="peer-daily-shell">
       <div class="peer-daily-meta">
@@ -3144,8 +3141,15 @@ async function readPeerDailyJson(response, label) {
   }
 }
 
-async function loadPeerDaily({ date = "" } = {}) {
+let peerDailyRequest;
+
+async function loadPeerDaily({ date = "", today = false } = {}) {
   if (!state.peerMonitorAccess || window.location.protocol === "file:") return;
+  // 消息入口和历史日期共用页面，较早的请求不能覆盖用户最近一次打开的日报。
+  peerDailyRequest?.abort();
+  const { signal } = (peerDailyRequest = new AbortController());
+  if (today) state.peerDailyDate = "";
+  state.peerDailyReport = null;
   state.peerDailyLoading = true;
   state.peerDailyError = "";
   renderPeerMonitor();
@@ -3154,28 +3158,30 @@ async function loadPeerDaily({ date = "" } = {}) {
     const historyResponse = await fetch(`/api/peer-monitor/daily/history?limit=30&_=${requestMarker}`, {
       headers: { accept: "application/json" },
       cache: "no-store",
+      signal,
     });
     const historyData = await readPeerDailyJson(historyResponse, "同行日报历史接口");
     if (!historyResponse.ok || !historyData.ok) {
       throw new Error(historyData.error || `HTTP ${historyResponse.status}`);
     }
+    if (signal.aborted) return;
     state.peerDailyHistory = historyData.history || [];
-    const selectedDate = date
-      || state.peerDailyDate
-      || state.peerDailyHistory[0]?.date
-      || getShanghaiDateString();
-    state.peerDailyDate = selectedDate;
+    const selectedDate = today ? "" : date || state.peerDailyDate || state.peerDailyHistory[0]?.date || "";
+    const params = new URLSearchParams({ _: requestMarker });
+    if (selectedDate) params.set("date", selectedDate);
     const reportResponse = await fetch(
-      `/api/peer-monitor/daily?date=${encodeURIComponent(selectedDate)}&_=${requestMarker}`,
+      `/api/peer-monitor/daily?${params}`,
       {
         headers: { accept: "application/json" },
         cache: "no-store",
+        signal,
       },
     );
     const reportData = await readPeerDailyJson(reportResponse, "同行日报接口");
+    if (signal.aborted) return;
+    state.peerDailyDate = reportData.report?.date || selectedDate || getShanghaiDateString();
     if (reportResponse.status === 404) {
-      state.peerDailyReport = null;
-      state.peerDailyError = reportData.error || `${selectedDate} 同行日报尚未生成`;
+      state.peerDailyError = reportData.error || `${state.peerDailyDate} 同行日报尚未生成`;
       return;
     }
     if (!reportResponse.ok || !reportData.ok) {
@@ -3183,11 +3189,14 @@ async function loadPeerDaily({ date = "" } = {}) {
     }
     state.peerDailyReport = reportData.report;
   } catch (error) {
-    state.peerDailyReport = null;
-    state.peerDailyError = `同行日报加载失败：${error instanceof Error ? error.message : String(error)}`;
+    if (!signal.aborted) {
+      state.peerDailyError = `同行日报加载失败：${error instanceof Error ? error.message : String(error)}`;
+    }
   } finally {
-    state.peerDailyLoading = false;
-    renderPeerMonitor();
+    if (!signal.aborted) {
+      state.peerDailyLoading = false;
+      renderPeerMonitor();
+    }
   }
 }
 
@@ -3294,7 +3303,7 @@ async function loadMorePeerArticles() {
   }
 }
 
-async function loadPeerMonitor() {
+async function loadPeerMonitor({ loadDaily = true } = {}) {
   if (!state.peerMonitorAccess || window.location.protocol === "file:") return;
   state.peerMonitorLoading = true;
   state.peerMonitorError = "";
@@ -3313,7 +3322,8 @@ async function loadPeerMonitor() {
     }
     state.peerMonitorLoading = false;
     if (state.peerActiveTab === "daily") {
-      await loadPeerDaily();
+      if (loadDaily && !state.peerDailyLoading) await loadPeerDaily();
+      else renderPeerMonitor();
     } else if (state.peerSelectedCode) {
       await loadPeerCompetitorData();
     } else {
@@ -4703,11 +4713,19 @@ function setView(routeValue) {
   const route = parseHashRoute(routeValue);
   let viewName = route.view;
   const currentRoute = parseHashRoute();
-  const routeQuery = route.query || currentRoute.query;
+  let routeQuery = route.query || currentRoute.query;
+  let peerDailyEntry = false;
 
   if (viewName === "peer-monitor") {
-    const peerDate = new URLSearchParams(String(routeQuery || "").replace(/^\?/, "")).get("peerDate") || "";
-    if (/^\d{4}-\d{2}-\d{2}$/.test(peerDate)) state.peerDailyDate = peerDate;
+    const params = new URLSearchParams(routeQuery);
+    peerDailyEntry = params.has("peerDate") || params.get("peerDaily") === "today";
+    if (peerDailyEntry) {
+      params.delete("peerDate");
+      params.delete("peerDaily");
+      const remainingQuery = params.toString();
+      routeQuery = remainingQuery ? `?${remainingQuery}` : "";
+      state.peerActiveTab = "daily";
+    }
   }
 
   if (!views.includes(viewName)) {
@@ -4734,7 +4752,10 @@ function setView(routeValue) {
   });
   document.body.classList.remove("menu-open");
   const nextHash = `${viewName}${routeQuery}`;
-  if (window.location.hash.replace(/^#/, "") !== nextHash) {
+  if (peerDailyEntry) {
+    // 消费消息入口参数，避免旧日期留在地址里，也让再次点击同一条消息触发加载。
+    window.history.replaceState(null, "", `#${nextHash}`);
+  } else if (window.location.hash.replace(/^#/, "") !== nextHash) {
     window.location.hash = nextHash;
   }
   renderContent();
@@ -4761,13 +4782,16 @@ function setView(routeValue) {
   if (viewName === "subscriptions" && !state.subscriptionLoaded && !state.subscriptionLoading) {
     loadSubscriptions();
   }
+  if (viewName === "peer-monitor" && peerDailyEntry) {
+    loadPeerDaily({ today: true });
+  }
   if (
     viewName === "peer-monitor"
     && state.peerMonitorAccess
     && !state.peerCompetitors.length
     && !state.peerMonitorLoading
   ) {
-    loadPeerMonitor();
+    loadPeerMonitor({ loadDaily: !peerDailyEntry });
   } else if (
     viewName === "peer-monitor"
     && state.peerMonitorAccess

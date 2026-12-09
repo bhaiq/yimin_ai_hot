@@ -3545,9 +3545,10 @@ async function listPeerArticles(competitorCode, { limit = 20, offset = 0 } = {})
   };
 }
 
-function getPeerDailyInternalUrl(reportDate) {
+// 群消息会长期保留，入口在打开时定位当天的同行日报。
+function getPeerDailyInternalUrl() {
   const baseUrl = peerDailyConfig.internalBaseUrl;
-  return baseUrl ? `${baseUrl}/#peer-monitor?peerDate=${encodeURIComponent(reportDate)}` : "";
+  return baseUrl ? `${baseUrl}/#peer-monitor?peerDaily=today` : "";
 }
 
 async function loadPeerDailyInput(reportDate) {
@@ -3928,7 +3929,7 @@ async function savePeerDailyReport({ input, analyses, aggregate, status, errors 
     window: input.window,
     aggregate,
     noUpdateNames: input.noUpdateNames,
-    internalUrl: getPeerDailyInternalUrl(input.reportDate),
+    internalUrl: getPeerDailyInternalUrl(),
   });
   const importantCount = aggregate.sharedTopics.length
     + aggregate.keyActions.length
