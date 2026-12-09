@@ -2212,14 +2212,14 @@ function renderSsoStats() {
       <div class="sso-summary-grid">
         <div class="sso-stat"><span>推送批次</span><strong>${escapeHtml(pushSummary.taskCount || 0)}</strong></div>
         <div class="sso-stat"><span>已发送</span><strong>${escapeHtml(pushSummary.sentCount || 0)}</strong></div>
-        <div class="sso-stat"><span>已点击</span><strong>${escapeHtml(pushSummary.visitedCount || 0)}</strong></div>
+        <div class="sso-stat"><span>已点击卡片</span><strong>${escapeHtml(pushSummary.visitedCount || 0)}</strong></div>
         <div class="sso-stat"><span>点击率</span><strong>${escapeHtml(pushVisitRate)}%</strong></div>
       </div>
     </section>
 
     <section class="sso-panel">
       <div class="sso-panel-head">
-        <h2>日报链接近 14 天点击</h2>
+        <h2>日报链接近 14 天访问</h2>
         <span>今日 ${escapeHtml(pushSummary.todayVisits || 0)} 次 · ${escapeHtml(pushSummary.uniqueVisitors || 0)} 人点击过</span>
       </div>
       <div class="sso-trend-list">
@@ -2269,7 +2269,7 @@ function renderSsoStats() {
 
     <section class="sso-panel">
       <div class="sso-panel-head">
-        <h2>最近日报链接点击</h2>
+        <h2>最近日报链接访问</h2>
         <span>最近 100 条</span>
       </div>
       <div class="sso-table-wrap">
@@ -4614,61 +4614,37 @@ async function loadFeedbackReview() {
   }
 }
 
-function getHashSearchParams() {
-  return new URLSearchParams(parseHashRoute().query.replace(/^\?/, ""));
-}
-
-function removeHashParam(name) {
-  const route = parseHashRoute();
-  const params = new URLSearchParams(route.query.replace(/^\?/, ""));
-  if (!params.has(name)) return;
-  params.delete(name);
-  const nextQuery = params.toString();
-  const nextHash = `#${route.view}${nextQuery ? `?${nextQuery}` : ""}`;
-  window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
-}
-
+// 清理当前入口的参数，避免刷新重复上报，同时允许同一标签再次打开原消息。
 async function recordSsoVisitFromHash() {
-  if (window.location.protocol === "file:") return;
+  if (window.location.protocol === "file:") return false;
 
-  const params = getHashSearchParams();
+  const { view: route, query } = parseHashRoute();
+  const params = new URLSearchParams(query);
   const ssoAuthCode = params.get("sso_auth_code");
   const ssoUserId = params.get("sso_user_id");
-  if (!ssoAuthCode) return;
+  if (!ssoAuthCode) return false;
 
-  const route = parseHashRoute().view;
-  const dedupeKey = `ssoVisit.${ssoAuthCode}.${ssoUserId || ""}`;
+  params.delete("sso_auth_code");
+  params.delete("sso_user_id");
+  const nextQuery = params.toString();
+  const nextHash = `#${route}${nextQuery ? `?${nextQuery}` : ""}`;
+  window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+
   try {
-    if (!sessionStorage.getItem(dedupeKey)) {
-      const response = await fetch("/api/sso/visit", {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify({
-          ssoAuthCode,
-          ssoUserId,
-          route,
-          pageUrl: window.location.href,
-        }),
-      });
-      if (response.ok) {
-        const data = await response.json().catch(() => ({}));
-        if (data.userName) {
-          state.ssoUserName = data.userName;
-          sessionStorage.setItem("yiminSsoUserName", data.userName);
-        }
-        if (data.userId) {
-          state.ssoUserId = data.userId;
-          state.ssoLocalTest = false;
-          sessionStorage.setItem("yiminSsoUserId", data.userId);
-        }
-        sessionStorage.setItem(dedupeKey, "1");
-      }
-    }
+    const response = await fetch("/api/sso/visit", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({
+        ssoAuthCode,
+        ssoUserId,
+        route,
+        pageUrl: window.location.href,
+      }),
+    });
+    return response.ok;
   } catch {
     /* SSO logging should not block reading the page. */
-  } finally {
-    removeHashParam("sso_auth_code");
-    removeHashParam("sso_user_id");
+    return false;
   }
 }
 
@@ -6030,7 +6006,11 @@ document.querySelector("#feedbackForm").addEventListener("submit", async (event)
   form.reset();
 });
 
-window.addEventListener("hashchange", () => {
+window.addEventListener("hashchange", async () => {
+  if (await recordSsoVisitFromHash()) {
+    await loadSsoIdentity();
+    await Promise.all([loadPeerMonitorAccess(), loadHAccess()]);
+  }
   const route = window.location.hash.replace("#", "");
   if (route) {
     setView(route);

@@ -968,6 +968,16 @@ async function initDb() {
           CONSTRAINT fk_push_logs_task FOREIGN KEY (task_id) REFERENCES yimin_push_tasks(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='日报推送日志表';
 
+        CREATE TABLE IF NOT EXISTS yimin_push_repeat_visits (
+          id BIGINT AUTO_INCREMENT PRIMARY KEY,
+          push_log_id BIGINT NOT NULL COMMENT '原推送记录',
+          visit_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '再次打开时间',
+          visit_ip VARCHAR(45) NULL COMMENT '访问 IP',
+          INDEX idx_push_repeat_visit_at (visit_at),
+          INDEX idx_push_repeat_log (push_log_id),
+          CONSTRAINT fk_push_repeat_log FOREIGN KEY (push_log_id) REFERENCES yimin_push_logs(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='日报链接再次打开记录，首次打开保留在推送日志';
+
         CREATE TABLE IF NOT EXISTS yimin_push_open_events (
           id BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '自增主键',
           token CHAR(12) NOT NULL COMMENT '日报访问令牌',
@@ -7874,12 +7884,13 @@ function startPushTaskInBackground(taskId) {
   }, 0);
 }
 
-async function recordPushVisit(token, ip) {
+// 每次卡片入口请求都计入访问；跨浏览器中转只交接身份。
+async function recordPushVisit(token, ip, identityHandoff) {
   await initDb();
 
   const row = await mysqlJson(`
     SELECT COALESCE(JSON_ARRAYAGG(
-      JSON_OBJECT('id', id, 'taskId', task_id, 'userid', userid, 'username', username, 'visitAt', visit_at)
+      JSON_OBJECT('id', id, 'taskId', task_id, 'userid', userid, 'username', username)
     ), JSON_ARRAY())
     FROM yimin_push_logs WHERE token = ${sqlString(token)}
   `);
@@ -7887,17 +7898,22 @@ async function recordPushVisit(token, ip) {
   if (!row || row.length === 0) return null;
 
   const log = row[0];
-  if (!log.visitAt) {
+  if (!identityHandoff) {
+    // 条件更新锁住首次点击，同一张卡片被并发打开时也只增加一次批次点击数。
     await mysqlExec(`
+      START TRANSACTION;
       UPDATE yimin_push_logs
       SET visit_at = CURRENT_TIMESTAMP, visit_ip = ${sqlString(ip || "")}
-      WHERE id = ${sqlNumber(log.id)}
-    `);
-
-    await mysqlExec(`
+      WHERE id = ${sqlNumber(log.id)} AND visit_at IS NULL;
+      SET @first_push_visit = ROW_COUNT();
       UPDATE yimin_push_tasks
       SET visited_count = visited_count + 1
-      WHERE id = ${sqlNumber(log.task_id || log.taskId)}
+      WHERE id = ${sqlNumber(log.taskId)} AND @first_push_visit = 1;
+      INSERT INTO yimin_push_repeat_visits (push_log_id, visit_ip)
+      SELECT id, ${sqlString(ip || "")}
+      FROM yimin_push_logs
+      WHERE id = ${sqlNumber(log.id)} AND @first_push_visit = 0;
+      COMMIT;
     `);
   }
 
@@ -7906,7 +7922,7 @@ async function recordPushVisit(token, ip) {
     userName: log.username,
   });
 
-  return { taskId: log.task_id || log.taskId, userid: log.userid, username: log.username };
+  return log;
 }
 
 async function recordPushOpenEvent({ token, eventName, eventDetail, ip, userAgent }) {
@@ -8131,7 +8147,8 @@ async function getDailyPushStats() {
         (SELECT COALESCE(SUM(sent_count), 0) FROM yimin_push_tasks) AS sent_count,
         (SELECT COALESCE(SUM(failed_count), 0) FROM yimin_push_tasks) AS failed_count,
         (SELECT COUNT(*) FROM yimin_push_logs WHERE visit_at IS NOT NULL) AS visited_count,
-        (SELECT COUNT(*) FROM yimin_push_logs WHERE DATE(visit_at) = CURDATE()) AS today_visits,
+        ((SELECT COUNT(*) FROM yimin_push_logs WHERE visit_at >= CURDATE() AND visit_at < CURDATE() + INTERVAL 1 DAY)
+         + (SELECT COUNT(*) FROM yimin_push_repeat_visits WHERE visit_at >= CURDATE() AND visit_at < CURDATE() + INTERVAL 1 DAY)) AS today_visits,
         (SELECT COUNT(DISTINCT userid) FROM yimin_push_logs WHERE visit_at IS NOT NULL) AS unique_visitors
     ) s;
   `)) || [];
@@ -8148,9 +8165,15 @@ async function getDailyPushStats() {
       SELECT DATE(visit_at) AS visit_day,
              COUNT(*) AS visits,
              COUNT(DISTINCT userid) AS users
-      FROM yimin_push_logs
-      WHERE visit_at IS NOT NULL
-        AND visit_at >= DATE_SUB(CURDATE(), INTERVAL 13 DAY)
+      FROM (
+        SELECT userid, visit_at FROM yimin_push_logs
+        WHERE visit_at >= DATE_SUB(CURDATE(), INTERVAL 13 DAY)
+        UNION ALL
+        SELECT l.userid, v.visit_at
+        FROM yimin_push_repeat_visits v
+        JOIN yimin_push_logs l ON l.id = v.push_log_id
+        WHERE v.visit_at >= DATE_SUB(CURDATE(), INTERVAL 13 DAY)
+      ) visits_in_window
       GROUP BY DATE(visit_at)
       ORDER BY visit_day
     ) d;
@@ -8190,11 +8213,15 @@ async function getDailyPushStats() {
       )
     ), JSON_ARRAY())
     FROM (
-      SELECT l.id, t.push_date, t.daily_date, l.userid, l.username, l.visit_at, l.visit_ip
-      FROM yimin_push_logs l
+      SELECT v.id, t.push_date, t.daily_date, l.userid, l.username, v.visit_at, v.visit_ip
+      FROM (
+        SELECT id, id AS push_log_id, visit_at, visit_ip FROM yimin_push_logs WHERE visit_at IS NOT NULL
+        UNION ALL
+        SELECT id, push_log_id, visit_at, visit_ip FROM yimin_push_repeat_visits
+      ) v
+      JOIN yimin_push_logs l ON l.id = v.push_log_id
       JOIN yimin_push_tasks t ON t.id = l.task_id
-      WHERE l.visit_at IS NOT NULL
-      ORDER BY l.visit_at DESC, l.id DESC
+      ORDER BY v.visit_at DESC, v.id DESC
       LIMIT 100
     ) r;
   `)) || [];
@@ -17243,7 +17270,8 @@ const server = createServer(async (req, res) => {
       const token = url.pathname.replace("/d/", "").split("/")[0];
       if (token && /^[a-kmnp-z2-9]{12}$/i.test(token)) {
         const ip = getClientIp(req);
-        const visitInfo = await recordPushVisit(token, ip);
+        const identityHandoff = url.searchParams.get("identity_handoff") === "1";
+        const visitInfo = await recordPushVisit(token, ip, identityHandoff);
         const identityCookies = buildIdentityCookies({
           userName: visitInfo?.username,
           userId: visitInfo?.userid,
@@ -17256,7 +17284,7 @@ const server = createServer(async (req, res) => {
         const identityHandoffUrl = buildPublicUrl(req, `/d/${token}?identity_handoff=1`);
         const ua = (req.headers["user-agent"] || "").toLowerCase();
 
-        if (ua.includes("wxwork") && url.searchParams.get("identity_handoff") !== "1") {
+        if (ua.includes("wxwork") && !identityHandoff) {
           const currentUrl = buildPublicUrl(req, `${url.pathname}${url.search}`);
           let jsConfig = null;
           let agentConfig = null;
