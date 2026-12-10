@@ -254,9 +254,11 @@ test("backfills all publishers across page boundaries and keeps separate exclusi
     assert.match(sql, /START TRANSACTION/);
     assert.match(sql, /DELETE d FROM yimin_department_daily_reports/);
     assert.match(sql, /DELETE r FROM yimin_market_reports/);
-    assert.match(sql, /DELETE r FROM yimin_daily_reports/);
+    assert.match(sql, /UPDATE yimin_daily_reports r\s+JOIN yimin_daily_report_items i ON i.report_id = r.id/);
+    assert.match(sql, /SET r.needs_rebuild = 1, r.content_revision = r.content_revision \+ 1/);
     assert.match(sql, /COMMIT/);
     assert.doesNotMatch(sql, /DELETE FROM yimin_articles/);
+    assert.doesNotMatch(sql, /DELETE(?:\s+\w+)?\s+FROM yimin_daily_reports\b/);
   }
 });
 
@@ -267,4 +269,57 @@ test("an already-applied backfill does not clear report caches again", async () 
     heat: 55, impact: "低影响", impactEn: "Low Impact",
   }]);
   assert.equal(writes.length, 0);
+});
+
+test("rebuilding a published brief uses its original window and retains its report ID", async () => {
+  const reportDate = "2026-12-10";
+  const original = {
+    id: 471,
+    needsRebuild: 1,
+    contentRevision: 2,
+    windowMode: "last24h",
+    windowStart: "2026-12-09T07:00:00+08:00",
+    windowEnd: "2026-12-10T07:00:00+08:00",
+  };
+  const windowStart = serverSource.indexOf("function getDailyRebuildWindow(");
+  const windowEnd = serverSource.indexOf("async function getDailyBaseReport(", windowStart);
+  const implementation = serverSource.slice(windowStart, windowEnd);
+  const expectedStart = new Date(original.windowStart).toISOString();
+  const expectedEnd = new Date(original.windowEnd).toISOString();
+  let saved = false;
+  const result = await runInNewContext(`${implementation}; generateDailyBaseReport(reportDate, "calendar", original);`, {
+    reportDate,
+    original,
+    dailyRecentLookbackHours: 48,
+    getDailyDateWindow(date, mode, end) {
+      assert.equal(date, reportDate);
+      assert.equal(mode, original.windowMode);
+      assert.equal(end.toISOString(), expectedEnd);
+      return { mode };
+    },
+    getDailyWindowLabel: () => "Original morning window",
+    async buildDailyContext(date, window) {
+      assert.equal(date, reportDate);
+      assert.equal(window.start.toISOString(), expectedStart);
+      assert.equal(window.end.toISOString(), expectedEnd);
+      return { window, relevantItems: [], events: [] };
+    },
+    generateDailyMarkdown: async () => ({ markdown: "# Rebuilt brief", model: "fallback" }),
+    getDailyContextItems: () => [],
+    sanitizeTextArtifacts: String,
+    markdownToHtml: String,
+    attachDailyWindowLabel: (report) => report,
+    formatShanghaiDateTimeISO: (date) => date.toISOString(),
+    async saveDailyBaseReport(report, context, existing) {
+      assert.equal(existing.id, 471);
+      assert.equal(existing.contentRevision, 2);
+      assert.equal(context.window.mode, "last24h");
+      assert.equal(report.windowEnd, expectedEnd);
+      saved = true;
+      return { id: 471 };
+    },
+  });
+  assert.equal(saved, true);
+  assert.equal(result.rebuilt, true);
+  assert.equal(result.report.windowMode, "last24h");
 });

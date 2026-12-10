@@ -164,6 +164,7 @@ let activeFetchRun = null;
 let activeArticleTranslationPromise = null;
 let activeArticleRelevancePromise = null;
 const dailyReportGenerationPromises = new Map();
+const dailyBaseReportGenerationPromises = new Map();
 const dailyLocalizationGenerationPromises = new Map();
 const departmentDailyGenerationPromises = new Map();
 const allDepartmentDailyGenerationPromises = new Map();
@@ -521,6 +522,8 @@ async function initDb() {
           relevant_item_count INT NOT NULL DEFAULT 0 COMMENT '与移民主题相关的文章数量',
           event_count INT NOT NULL DEFAULT 0 COMMENT '聚合后的事件数量',
           model VARCHAR(120) NULL COMMENT '生成报告所用的 AI 模型名称',
+          needs_rebuild TINYINT(1) NOT NULL DEFAULT 0 COMMENT '内容规则变更后等待重算',
+          content_revision BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '防止旧生成任务覆盖新版本',
           generated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '报告生成时间',
           created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
           updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
@@ -1241,7 +1244,7 @@ async function initDb() {
         SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
         WHERE TABLE_SCHEMA = ${sqlString(dbConfig.database)}
           AND TABLE_NAME = 'yimin_daily_reports'
-          AND COLUMN_NAME IN ('relevant_item_count', 'event_count');
+          AND COLUMN_NAME IN ('relevant_item_count', 'event_count', 'needs_rebuild', 'content_revision');
       `);
       if (!dailyReportMetricColumns.includes("relevant_item_count")) {
         await mysqlExec(`
@@ -1255,6 +1258,20 @@ async function initDb() {
           ALTER TABLE yimin_daily_reports
           ADD COLUMN event_count INT NOT NULL DEFAULT 0 COMMENT '聚合后的事件数量'
           AFTER relevant_item_count;
+        `);
+      }
+      if (!dailyReportMetricColumns.includes("needs_rebuild")) {
+        await mysqlExec(`
+          ALTER TABLE yimin_daily_reports
+          ADD COLUMN needs_rebuild TINYINT(1) NOT NULL DEFAULT 0 COMMENT '内容规则变更后等待重算'
+          AFTER model;
+        `);
+      }
+      if (!dailyReportMetricColumns.includes("content_revision")) {
+        await mysqlExec(`
+          ALTER TABLE yimin_daily_reports
+          ADD COLUMN content_revision BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '防止旧生成任务覆盖新版本'
+          AFTER needs_rebuild;
         `);
       }
 
@@ -1431,24 +1448,6 @@ async function initDb() {
 }
 
 async function ensureReportDateUniqueness() {
-  await mysqlExec(`
-    DELETE d FROM yimin_daily_reports d
-    JOIN (
-      SELECT report_date, MAX(id) AS keep_id
-      FROM yimin_daily_reports
-      GROUP BY report_date
-      HAVING COUNT(*) > 1
-    ) dup ON dup.report_date = d.report_date AND d.id <> dup.keep_id;
-
-    DELETE m FROM yimin_market_reports m
-    JOIN (
-      SELECT report_date, MAX(id) AS keep_id
-      FROM yimin_market_reports
-      GROUP BY report_date
-      HAVING COUNT(*) > 1
-    ) dup ON dup.report_date = m.report_date AND m.id <> dup.keep_id;
-  `);
-
   const dailyIndex = await mysqlRun(`
     SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS
     WHERE TABLE_SCHEMA = ${sqlString(dbConfig.database)}
@@ -1456,7 +1455,26 @@ async function ensureReportDateUniqueness() {
       AND INDEX_NAME = 'uk_yimin_daily_reports_date';
   `);
   if (!dailyIndex.includes("uk_yimin_daily_reports_date")) {
+    // 旧库合并同日报告前，先把 H 候选迁到保留的日报，避免级联删除草稿。
     await mysqlExec(`
+      START TRANSACTION;
+      UPDATE yimin_h_topics t
+      JOIN yimin_daily_reports r ON r.id = t.source_report_id
+      JOIN (
+        SELECT report_date, MAX(id) AS keep_id
+        FROM yimin_daily_reports
+        GROUP BY report_date
+        HAVING COUNT(*) > 1
+      ) dup ON dup.report_date = r.report_date AND r.id <> dup.keep_id
+      SET t.source_report_id = dup.keep_id;
+      DELETE d FROM yimin_daily_reports d
+      JOIN (
+        SELECT report_date, MAX(id) AS keep_id
+        FROM yimin_daily_reports
+        GROUP BY report_date
+        HAVING COUNT(*) > 1
+      ) dup ON dup.report_date = d.report_date AND d.id <> dup.keep_id;
+      COMMIT;
       ALTER TABLE yimin_daily_reports
       ADD UNIQUE KEY uk_yimin_daily_reports_date (report_date);
     `);
@@ -1470,6 +1488,13 @@ async function ensureReportDateUniqueness() {
   `);
   if (!marketIndex.includes("uk_yimin_market_reports_date")) {
     await mysqlExec(`
+      DELETE m FROM yimin_market_reports m
+      JOIN (
+        SELECT report_date, MAX(id) AS keep_id
+        FROM yimin_market_reports
+        GROUP BY report_date
+        HAVING COUNT(*) > 1
+      ) dup ON dup.report_date = m.report_date AND m.id <> dup.keep_id;
       ALTER TABLE yimin_market_reports
       ADD UNIQUE KEY uk_yimin_market_reports_date (report_date);
     `);
@@ -1561,7 +1586,7 @@ async function backfillArticleContentPolicies() {
     `);
   }
 
-  // 排除标记与受影响的日报、英文版和市场素材缓存同步更新，原始文章保留。
+  // 保留公共日报主键和原统计窗口。正文待重算期间不再对外提供，避免级联删除 H 候选和草稿。
   // 全信源分页回填，避免旧的相关性缓存继续放行范围外文章，也避免一次加载全部历史记录。
   let lastId = 0;
   while (true) {
@@ -1626,9 +1651,10 @@ async function backfillArticleContentPolicies() {
         JOIN yimin_market_materials m ON m.report_id = r.id
         JOIN yimin_articles a ON a.dedupe_hash = m.article_hash
         WHERE a.id IN (${ids.map(sqlNumber).join(",")});
-        DELETE r FROM yimin_daily_reports r
+        UPDATE yimin_daily_reports r
         JOIN yimin_daily_report_items i ON i.report_id = r.id
         JOIN yimin_articles a ON a.dedupe_hash = i.article_hash
+        SET r.needs_rebuild = 1, r.content_revision = r.content_revision + 1
         WHERE a.id IN (${ids.map(sqlNumber).join(",")});
         COMMIT;
       `);
@@ -2572,26 +2598,30 @@ async function updateSourceDistributionSetting(sourceIdValue, data, session) {
     throw error;
   }
 
+  const currentDate = getShanghaiDate();
   await mysqlExec(`
+    START TRANSACTION;
+    SELECT enabled = 1 AND public_daily_enabled <> ${data.publicDailyEnabled ? 1 : 0}
+    INTO @invalidate_public_daily
+    FROM yimin_sources
+    WHERE id = ${sqlNumber(sourceId)}
+    FOR UPDATE;
+
     UPDATE yimin_sources
     SET public_daily_enabled = ${data.publicDailyEnabled ? 1 : 0},
         public_daily_exclusion_reason = ${data.publicDailyEnabled ? "NULL" : sqlString(reason)},
         public_daily_updated_by = ${sqlString(session?.username || "admin")},
         public_daily_updated_at = CURRENT_TIMESTAMP
     WHERE id = ${sqlNumber(sourceId)};
+    DELETE FROM yimin_department_daily_reports
+    WHERE report_date = ${sqlString(currentDate)}
+      AND @invalidate_public_daily = 1;
+    UPDATE yimin_daily_reports
+    SET needs_rebuild = 1, content_revision = content_revision + 1
+    WHERE report_date = ${sqlString(currentDate)}
+      AND @invalidate_public_daily = 1;
+    COMMIT;
   `);
-  if (
-    Boolean(Number(result.enabled))
-    && Boolean(Number(result.publicDailyEnabled)) !== data.publicDailyEnabled
-  ) {
-    const currentDate = getShanghaiDate();
-    await mysqlExec(`
-      DELETE FROM yimin_department_daily_reports
-      WHERE report_date = ${sqlString(currentDate)};
-      DELETE FROM yimin_daily_reports
-      WHERE report_date = ${sqlString(currentDate)};
-    `);
-  }
   cache = null;
   return listSourceDistributionSettings();
 }
@@ -3535,6 +3565,7 @@ async function getPushSubscriptionStats(dailyDate, userIds) {
         ON ad.article_hash = a.dedupe_hash
        AND ad.analysis_version = ${sqlString(dailyAnalysisVersion)}
       WHERE r.report_date = ${sqlString(dailyDate)}
+        AND r.needs_rebuild = 0
         AND COALESCE(ad.relevant, 1) = 1
       GROUP BY a.source_id
     ) source_items;
@@ -5722,6 +5753,7 @@ async function getRecentDailyUsage(date, lookbackDays = 7) {
     JOIN yimin_daily_reports r ON r.id = i.report_id
     WHERE r.report_date < ${sqlString(date)}
       AND r.report_date >= DATE_SUB(${sqlString(date)}, INTERVAL ${sqlNumber(lookbackDays, 7)} DAY)
+      AND r.needs_rebuild = 0
       AND i.relevant = 1;
   `);
 
@@ -6081,8 +6113,7 @@ function buildDailyEvents(items, usage) {
   return events.sort((a, b) => b.importance - a.importance || b.articleCount - a.articleCount);
 }
 
-async function buildDailyContext(date, { windowMode = "calendar" } = {}) {
-  const window = getDailyDateWindow(date, windowMode);
+async function buildDailyContext(date, window) {
   let items = await listDailyCandidateArticlesFromDb(window);
   if (items.length === 0) {
     await refreshFeeds();
@@ -6416,25 +6447,16 @@ function getDailyArticleSnapshot(item) {
   };
 }
 
-async function saveDailyReportItems(reportDate, context) {
-  const row = await mysqlJson(`
-    SELECT JSON_OBJECT('id', id)
-    FROM yimin_daily_reports
-    WHERE report_date = ${sqlString(reportDate)}
-    LIMIT 1;
-  `);
-  const reportId = row?.id;
-  if (!reportId) return;
-
-  await mysqlExec(`
-    DELETE FROM yimin_daily_report_items WHERE report_id = ${sqlNumber(reportId)};
-    DELETE FROM yimin_daily_report_events WHERE report_id = ${sqlNumber(reportId)};
-  `);
+function buildDailyReportItemStatements(context) {
+  const statements = [
+    "DELETE FROM yimin_daily_report_items WHERE report_id = @daily_report_id;",
+    "DELETE FROM yimin_daily_report_events WHERE report_id = @daily_report_id;",
+  ];
 
   const items = getDailyContextItems(context);
   for (const batch of chunkArray(items, 100)) {
-    const values = batch.map((item) => `(
-      ${sqlNumber(reportId)},
+    const rows = batch.map((item) => `SELECT
+      @daily_report_id,
       ${sqlString(item.id)},
       ${sqlString(item.eventKey || item.topicKey)},
       ${sqlString(item.eventKey || "")},
@@ -6443,20 +6465,20 @@ async function saveDailyReportItems(reportDate, context) {
       ${sqlNumber(item.analysis?.importance || 0)},
       ${sqlDate(item.articleDate)},
       ${sqlJson(getDailyArticleSnapshot(item))}
-    )`);
-    if (!values.length) continue;
-    await mysqlExec(`
+      FROM DUAL
+      WHERE @daily_report_id IS NOT NULL`);
+    statements.push(`
       INSERT INTO yimin_daily_report_items (
         report_id, article_hash, topic_key, event_key, section,
         relevant, importance, article_date, article_snapshot
       )
-      VALUES ${values.join(",")};
+      ${rows.join("\nUNION ALL\n")};
     `);
   }
 
   for (const batch of chunkArray(context.events || [], 100)) {
-    const values = batch.map((event) => `(
-      ${sqlNumber(reportId)},
+    const rows = batch.map((event) => `SELECT
+      @daily_report_id,
       ${sqlString(event.eventKey)},
       ${sqlString(event.dailySection)},
       ${sqlString(event.title)},
@@ -6468,16 +6490,17 @@ async function saveDailyReportItems(reportDate, context) {
       ${sqlNumber(event.sourceCount)},
       ${sqlString(event.representativeUrl)},
       ${sqlJson(event.articleHashes)}
-    )`);
-    if (!values.length) continue;
-    await mysqlExec(`
+      FROM DUAL
+      WHERE @daily_report_id IS NOT NULL`);
+    statements.push(`
       INSERT INTO yimin_daily_report_events (
         report_id, event_key, section, title, summary, country, category,
         importance, article_count, source_count, representative_url, article_hashes_json
       )
-      VALUES ${values.join(",")};
+      ${rows.join("\nUNION ALL\n")};
     `);
   }
+  return statements.join("\n");
 }
 
 async function callDeepSeek(prompt, options = {}) {
@@ -6670,7 +6693,7 @@ function extractMarkdownTitle(markdown, fallback) {
   return sanitizeTextArtifacts(firstHeading ? firstHeading.replace(/^#\s+/, "") : fallback);
 }
 
-async function loadDailyReportBaseRow(date) {
+async function loadDailyReportBaseRow(date, { includeInvalidated = false } = {}) {
   return mysqlJson(`
     SELECT JSON_OBJECT(
       'id', id,
@@ -6682,6 +6705,8 @@ async function loadDailyReportBaseRow(date) {
       'relevantItemCount', relevant_item_count,
       'eventCount', event_count,
       'model', model,
+      'needsRebuild', needs_rebuild,
+      'contentRevision', content_revision,
       'generatedAt', DATE_FORMAT(generated_at, '%Y-%m-%dT%H:%i:%s+08:00'),
       'windowMode', window_mode,
       'windowStart', IF(window_start_at IS NULL, NULL, DATE_FORMAT(window_start_at, '%Y-%m-%dT%H:%i:%s+08:00')),
@@ -6689,6 +6714,7 @@ async function loadDailyReportBaseRow(date) {
     )
     FROM yimin_daily_reports
     WHERE report_date = ${sqlString(date)}
+      ${includeInvalidated ? "" : "AND needs_rebuild = 0"}
     LIMIT 1;
   `);
 }
@@ -6746,7 +6772,7 @@ function getDailyLocalizationInputHash(baseReport, events, language) {
     .digest("hex");
 }
 
-async function loadDailyLocalization(reportId, language) {
+async function loadDailyLocalization(baseRow, language) {
   return mysqlJson(`
     SELECT JSON_OBJECT(
       'language', language,
@@ -6758,20 +6784,27 @@ async function loadDailyLocalization(reportId, language) {
       'generatedAt', DATE_FORMAT(generated_at, '%Y-%m-%dT%H:%i:%s+08:00')
     )
     FROM yimin_daily_report_localizations
-    WHERE report_id = ${sqlNumber(reportId)}
+    WHERE report_id = ${sqlNumber(baseRow.id)}
       AND language = ${sqlString(language)}
+      AND EXISTS (
+        SELECT 1 FROM yimin_daily_reports
+        WHERE id = ${sqlNumber(baseRow.id)}
+          AND content_revision = ${sqlNumber(baseRow.contentRevision)}
+          AND needs_rebuild = 0
+      )
     LIMIT 1;
   `);
 }
 
-async function saveDailyLocalization(reportId, language, localization) {
+async function saveDailyLocalization(baseRow, language, localization) {
+  // 已失效或被替换的正文版本不能写回英文缓存。
   await mysqlExec(`
     INSERT INTO yimin_daily_report_localizations (
       report_id, language, title, content_markdown, content_html,
       input_hash, model, generated_at
     )
-    VALUES (
-      ${sqlNumber(reportId)},
+    SELECT
+      id,
       ${sqlString(language)},
       ${sqlString(localization.title)},
       ${sqlString(localization.contentMarkdown)},
@@ -6779,7 +6812,10 @@ async function saveDailyLocalization(reportId, language, localization) {
       ${sqlString(localization.inputHash)},
       ${sqlString(localization.model)},
       CURRENT_TIMESTAMP
-    )
+    FROM yimin_daily_reports
+    WHERE id = ${sqlNumber(baseRow.id)}
+      AND content_revision = ${sqlNumber(baseRow.contentRevision)}
+      AND needs_rebuild = 0
     ON DUPLICATE KEY UPDATE
       title = VALUES(title),
       content_markdown = VALUES(content_markdown),
@@ -6975,7 +7011,7 @@ async function getDailyReportLocalization(baseReport, language, { refresh = fals
   if (!baseRow) return null;
 
   if (!refresh) {
-    const cached = await loadDailyLocalization(baseRow.id, normalizedLanguage);
+    const cached = await loadDailyLocalization(baseRow, normalizedLanguage);
     if (cached?.contentMarkdown) {
       return mergeDailyLocalization(baseRow, cached);
     }
@@ -7031,7 +7067,7 @@ async function getDailyReportLocalization(baseReport, language, { refresh = fals
       model,
       generatedAt: formatShanghaiDateTimeISO(new Date()),
     };
-    await saveDailyLocalization(baseRow.id, normalizedLanguage, localization);
+    await saveDailyLocalization(baseRow, normalizedLanguage, localization);
     return localization;
   })();
 
@@ -7053,150 +7089,146 @@ async function prebuildDailyLocalizations(report) {
   }
 }
 
-async function getDailyReport(date = getShanghaiDate(), { refresh = false, windowMode = "calendar", language = "zh", prebuildLocalizations = true } = {}) {
-  await initDb();
+async function saveDailyBaseReport(report, context, existing) {
+  const values = {
+    window_start_at: sqlDate(context.window.start),
+    window_end_at: sqlDate(context.window.end),
+    window_mode: sqlString(report.windowMode),
+    title: sqlString(report.title),
+    content_markdown: sqlString(report.contentMarkdown),
+    content_html: sqlString(report.html),
+    source_item_count: sqlNumber(report.sourceItemCount),
+    relevant_item_count: sqlNumber(report.relevantItemCount),
+    event_count: sqlNumber(report.eventCount),
+    model: sqlString(report.model),
+    generated_at: "CURRENT_TIMESTAMP",
+  };
 
-  const normalizedLanguage = normalizeDailyLanguage(language);
-  if (normalizedLanguage !== "zh") {
-    const baseReport = await getDailyReport(date, {
-      refresh,
-      windowMode,
-      language: "zh",
-      prebuildLocalizations: false,
-    });
-    return getDailyReportLocalization(baseReport, normalizedLanguage, { refresh });
-  }
-
-  if (!refresh) {
-    const existing = await mysqlJson(`
-      SELECT JSON_OBJECT(
-        'date', DATE_FORMAT(report_date, '%Y-%m-%d'),
-        'title', title,
-        'contentMarkdown', content_markdown,
-        'html', content_html,
-        'sourceItemCount', source_item_count,
-        'relevantItemCount', relevant_item_count,
-        'eventCount', event_count,
-        'model', model,
-        'generatedAt', DATE_FORMAT(generated_at, '%Y-%m-%dT%H:%i:%s+08:00'),
-        'windowMode', window_mode,
-        'windowStart', IF(window_start_at IS NULL, NULL, DATE_FORMAT(window_start_at, '%Y-%m-%dT%H:%i:%s+08:00')),
-        'windowEnd', IF(window_end_at IS NULL, NULL, DATE_FORMAT(window_end_at, '%Y-%m-%dT%H:%i:%s+08:00'))
-      )
-      FROM yimin_daily_reports
-      WHERE report_date = ${sqlString(date)}
-      LIMIT 1;
-    `);
-
-    // A fallback report is still a complete, usable daily report. It usually means
-    // the model timed out and the deterministic renderer took over. Treating it as
-    // a cache miss hides the report and makes every page view start another costly
-    // generation attempt.
-    if (existing?.contentMarkdown) {
-      existing.contentMarkdown = sanitizeTextArtifacts(existing.contentMarkdown);
-      existing.html = markdownToHtml(existing.contentMarkdown);
-      startHTopicGenerationInBackground(date);
-      return attachDailyWindowLabel({ ...existing, language: "zh" });
-    }
-  }
-
-  const dailyContext = await buildDailyContext(date, { windowMode });
-  const selectedItems = getDailyContextItems(dailyContext);
-  const relevantItemCount = dailyContext.relevantItems.length;
-  const eventCount = dailyContext.events.length;
-
-  const generated = await generateDailyMarkdown(date, dailyContext);
-  let markdown = generated.markdown;
-  let model = generated.model;
-  markdown = sanitizeTextArtifacts(markdown);
-
-  const title = dailyContext.window.mode === "last24h" ? `移民热点早报（${date}）` : `移民热点日报（${date}）`;
-  const html = markdownToHtml(markdown);
-
-  await mysqlExec(`
-    INSERT INTO yimin_daily_reports (
-      report_date, window_start_at, window_end_at, window_mode,
-      title, content_markdown, content_html, source_item_count,
-      relevant_item_count, event_count, model, generated_at
-    )
-    VALUES (
-      ${sqlString(date)},
-      ${sqlDate(dailyContext.window.start)},
-      ${sqlDate(dailyContext.window.end)},
-      ${sqlString(dailyContext.window.mode)},
-      ${sqlString(title)},
-      ${sqlString(markdown)},
-      ${sqlString(html)},
-      ${sqlNumber(selectedItems.length)},
-      ${sqlNumber(relevantItemCount)},
-      ${sqlNumber(eventCount)},
-      ${sqlString(model)},
-      CURRENT_TIMESTAMP
-    )
-    ON DUPLICATE KEY UPDATE
-      window_start_at = VALUES(window_start_at),
-      window_end_at = VALUES(window_end_at),
-      window_mode = VALUES(window_mode),
-      title = VALUES(title),
-      content_markdown = VALUES(content_markdown),
-      content_html = VALUES(content_html),
-      source_item_count = VALUES(source_item_count),
-      relevant_item_count = VALUES(relevant_item_count),
-      event_count = VALUES(event_count),
-      model = VALUES(model),
-      generated_at = CURRENT_TIMESTAMP,
-      updated_at = CURRENT_TIMESTAMP;
+  // 仅发布基于当前版本生成的结果。正文、明细和旧英文缓存的替换在同一事务提交。
+  const statement = existing
+    ? `UPDATE yimin_daily_reports
+       SET ${Object.entries(values).map(([column, value]) => `${column} = ${value}`).join(", ")},
+           needs_rebuild = 0, content_revision = content_revision + 1
+       WHERE id = ${sqlNumber(existing.id)}
+         AND content_revision = ${sqlNumber(existing.contentRevision)};`
+    : `INSERT INTO yimin_daily_reports (report_date, ${Object.keys(values).join(", ")})
+       VALUES (${sqlString(report.date)}, ${Object.values(values).join(", ")})
+       ON DUPLICATE KEY UPDATE id = id;`;
+  const reportId = existing ? sqlNumber(existing.id) : "LAST_INSERT_ID()";
+  return mysqlJson(`
+    START TRANSACTION;
+    ${statement}
+    SET @daily_report_id = IF(ROW_COUNT() = 1, ${reportId}, NULL);
+    ${buildDailyReportItemStatements(context)}
+    DELETE FROM yimin_daily_report_localizations WHERE report_id = @daily_report_id;
+    COMMIT;
+    SELECT JSON_OBJECT('id', @daily_report_id);
   `);
-  await saveDailyReportItems(date, dailyContext);
+}
 
+function formatDailyBaseReport({ needsRebuild, contentRevision, ...report }) {
+  report.contentMarkdown = sanitizeTextArtifacts(report.contentMarkdown);
+  report.html = markdownToHtml(report.contentMarkdown);
+  return attachDailyWindowLabel({ ...report, language: "zh" });
+}
+
+function getDailyRebuildWindow(date, report) {
+  const end = new Date(report.windowEnd || report.generatedAt);
+  const window = getDailyDateWindow(date, report.windowMode, end);
+  if (!report.windowStart || !report.windowEnd) return window;
+
+  const start = new Date(report.windowStart);
+  return {
+    ...window,
+    start,
+    end,
+    recentStart: new Date(end.getTime() - dailyRecentLookbackHours * 36e5),
+    label: getDailyWindowLabel({ start, end }),
+  };
+}
+
+async function generateDailyBaseReport(date, windowMode, existing) {
+  const rebuilt = Boolean(existing?.needsRebuild);
+  // 回填或分发配置变更只能重算内容，不能把已发布早报的时间窗口移到当前时刻。
+  const window = rebuilt ? getDailyRebuildWindow(date, existing) : getDailyDateWindow(date, windowMode);
+  const context = await buildDailyContext(date, window);
+  const generated = await generateDailyMarkdown(date, context);
+  const contentMarkdown = sanitizeTextArtifacts(generated.markdown);
   const report = attachDailyWindowLabel({
     date,
-    title,
-    contentMarkdown: markdown,
-    html,
-    sourceItemCount: selectedItems.length,
-    relevantItemCount,
-    eventCount,
-    model,
-    windowMode: dailyContext.window.mode,
-    windowStart: formatShanghaiDateTimeISO(dailyContext.window.start),
-    windowEnd: formatShanghaiDateTimeISO(dailyContext.window.end),
+    title: window.mode === "last24h" ? `移民热点早报（${date}）` : `移民热点日报（${date}）`,
+    contentMarkdown,
+    html: markdownToHtml(contentMarkdown),
+    sourceItemCount: getDailyContextItems(context).length,
+    relevantItemCount: context.relevantItems.length,
+    eventCount: context.events.length,
+    model: generated.model,
+    windowMode: window.mode,
+    windowStart: formatShanghaiDateTimeISO(window.start),
+    windowEnd: formatShanghaiDateTimeISO(window.end),
     generatedAt: formatShanghaiDateTimeISO(new Date()),
     language: "zh",
   });
-  if (prebuildLocalizations) {
+
+  if ((await saveDailyBaseReport(report, context, existing))?.id) {
+    return { report, generated: true, rebuilt };
+  }
+
+  const current = await loadDailyReportBaseRow(date);
+  if (current?.contentMarkdown) {
+    return { report: formatDailyBaseReport(current), generated: false, rebuilt };
+  }
+  throw new Error(`${date} 日报生成期间内容规则已变化，请重试`);
+}
+
+async function getDailyBaseReport(date, { refresh, windowMode }) {
+  const existing = await loadDailyReportBaseRow(date, { includeInvalidated: true });
+  // 降级报告也可用。仅在显式刷新或内容需要重算时替换已有版本。
+  if (!refresh && !existing?.needsRebuild && existing?.contentMarkdown) {
+    return { report: formatDailyBaseReport(existing), generated: false, rebuilt: false };
+  }
+
+  // 中英文、同步和后台请求共用同一份公共正文，避免同时重算同一天。
+  if (dailyBaseReportGenerationPromises.has(date)) {
+    return dailyBaseReportGenerationPromises.get(date);
+  }
+  const promise = generateDailyBaseReport(date, windowMode, existing)
+    .finally(() => dailyBaseReportGenerationPromises.delete(date));
+  dailyBaseReportGenerationPromises.set(date, promise);
+  return promise;
+}
+
+async function getDailyReport(date = getShanghaiDate(), { refresh = false, windowMode = "calendar", language = "zh" } = {}) {
+  await initDb();
+  const normalizedLanguage = normalizeDailyLanguage(language);
+  const { report, generated, rebuilt } = await getDailyBaseReport(date, { refresh, windowMode });
+
+  if (normalizedLanguage === "zh" && generated) {
     await prebuildDailyLocalizations(report);
   }
-  startHTopicGenerationInBackground(date, { refresh });
-  return report;
+  // 公共日报修订不触发 H 候选重选，继续保留已有的编辑工作。
+  if (!rebuilt) {
+    startHTopicGenerationInBackground(date, { refresh: generated && refresh });
+  }
+  return normalizedLanguage === "zh"
+    ? report
+    : getDailyReportLocalization(report, normalizedLanguage, { refresh });
 }
 
 async function readCachedDailyReport(date, { language = "zh" } = {}) {
   await initDb();
-
   const normalizedLanguage = normalizeDailyLanguage(language);
   const baseRow = await loadDailyReportBaseRow(date);
-  // Fallback only describes how the report was produced; it does not mean the
-  // persisted report is missing. Serve it whenever it contains usable content.
   if (!baseRow?.contentMarkdown) {
     return null;
   }
 
-  if (baseRow.contentMarkdown) {
-    baseRow.contentMarkdown = sanitizeTextArtifacts(baseRow.contentMarkdown);
-    baseRow.html = markdownToHtml(baseRow.contentMarkdown);
-  }
-
-  const baseReport = attachDailyWindowLabel({ ...baseRow, language: "zh" });
+  const baseReport = formatDailyBaseReport(baseRow);
   if (normalizedLanguage === "zh") {
     return baseReport;
   }
-
-  const cached = await loadDailyLocalization(baseRow.id, normalizedLanguage);
-  if (!cached?.contentMarkdown || cached.model === "fallback") {
-    return null;
-  }
-  return mergeDailyLocalization(baseRow, cached);
+  const cached = await loadDailyLocalization(baseRow, normalizedLanguage);
+  return cached?.contentMarkdown ? mergeDailyLocalization(baseRow, cached) : null;
 }
 
 function startDailyReportInBackground(date, { refresh = false, windowMode = "calendar", language = "zh" } = {}) {
@@ -7234,10 +7266,9 @@ function startDailyReportInBackground(date, { refresh = false, windowMode = "cal
   return generationPromise;
 }
 
-function isDailyReportGenerationRunning(date, { windowMode = "calendar", language = "zh" } = {}) {
-  const normalizedLanguage = normalizeDailyLanguage(language);
-  const normalizedWindowMode = normalizeDailyWindowMode(windowMode);
-  return dailyReportGenerationPromises.has(`${date}:${normalizedWindowMode}:${normalizedLanguage}`);
+function isDailyReportGenerationRunning(date) {
+  return dailyBaseReportGenerationPromises.has(date)
+    || [...dailyReportGenerationPromises.keys()].some((key) => key.startsWith(`${date}:`));
 }
 
 let hContentProfileCache = null;
@@ -7902,12 +7933,14 @@ async function generateHTopics(date = getShanghaiDate(), { refresh = false, acto
     accepted.push({ event, candidate });
   }
 
+  // 候选一旦已有草稿，就继续显示，避免自动选题换一批时隐藏编辑成果。
   await mysqlExec(`
-    UPDATE yimin_h_topics
+    UPDATE yimin_h_topics t
     SET status = 'archived',
         updated_at = CURRENT_TIMESTAMP
-    WHERE topic_date = ${sqlString(date)}
-      AND status = 'candidate';
+    WHERE t.topic_date = ${sqlString(date)}
+      AND t.status = 'candidate'
+      AND NOT EXISTS (SELECT 1 FROM yimin_h_drafts d WHERE d.topic_id = t.id);
   `);
   for (const { event, candidate } of accepted) {
     await insertHTopicCandidate(date, report, event, candidate, profile, inputHash, recentTopics);
@@ -11086,6 +11119,7 @@ async function getMyDailySupplement(identity, date = getShanghaiDate()) {
     )
     FROM yimin_daily_reports
     WHERE report_date = ${sqlString(date)}
+      AND needs_rebuild = 0
     LIMIT 1;
   `);
 
@@ -11147,6 +11181,7 @@ async function getMyDailySupplement(identity, date = getShanghaiDate()) {
       JOIN yimin_sources s ON s.id = a.source_id
       LEFT JOIN yimin_article_daily_analysis ad ON ad.article_hash = i.article_hash
       WHERE r.report_date = ${sqlString(date)}
+        AND r.needs_rebuild = 0
         AND i.relevant = 1
         AND a.daily_excluded = 0
         AND s.enabled = 1
@@ -11347,6 +11382,7 @@ async function getDepartmentDailyInput(department, date) {
     )
     FROM yimin_daily_reports
     WHERE report_date = ${sqlString(date)}
+      AND needs_rebuild = 0
     LIMIT 1;
   `);
   if (!report) return null;
@@ -11664,6 +11700,7 @@ async function generateAllDepartmentDailyReports(date, { refresh = false } = {})
     )
     FROM yimin_daily_reports
     WHERE report_date = ${sqlString(date)}
+      AND needs_rebuild = 0
     LIMIT 1;
   `);
   if (!publicReport) {
@@ -12201,8 +12238,11 @@ const server = createServer(async (req, res) => {
       const sync = url.searchParams.get("sync") === "1";
       const windowMode = getDailyWindowModeFromSearch(url.searchParams);
       const language = normalizeDailyLanguage(url.searchParams.get("lang"));
-      if (!sync) {
-        if (!refresh) {
+      // 页面轮询仅读结果和任务状态，失败后不会自动发起新的模型调用。
+      const statusOnly = url.searchParams.get("status") === "1";
+      if (!sync || statusOnly) {
+        const runningBeforeRead = statusOnly && isDailyReportGenerationRunning(date);
+        if ((!refresh || statusOnly) && !runningBeforeRead) {
           const cached = await readCachedDailyReport(date, { language });
           if (cached) {
             sendJson(res, 200, {
@@ -12213,13 +12253,20 @@ const server = createServer(async (req, res) => {
           }
         }
 
-        startDailyReportInBackground(date, { refresh, windowMode, language });
+        if (!statusOnly) {
+          startDailyReportInBackground(date, { refresh, windowMode, language });
+        }
+        const running = isDailyReportGenerationRunning(date);
+        if (statusOnly && !runningBeforeRead && !running) {
+          sendJson(res, 404, { ok: false, date, language, running, error: "暂无可用日报" });
+          return;
+        }
         sendJson(res, 202, {
           ok: true,
           date,
           language,
           running: true,
-          status: isDailyReportGenerationRunning(date, { windowMode, language }) ? "running" : "queued",
+          status: running ? "running" : "queued",
           message: "日报生成已在后台开始，可稍后刷新日报页面查看结果；如需等待结果，请加 sync=1。",
         });
         return;

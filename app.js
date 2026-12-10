@@ -122,6 +122,8 @@ const i18n = {
     "daily.meta": "{model} · 全量 {sourceCount} 条{extra}",
     "daily.analyzedMeta": " · 相关 {relevantCount} 条 · 聚合 {eventCount} 个事件",
     "daily.generating": "正在加载日报...",
+    "daily.background": "日报仍在后台生成，稍后可重新打开查看。",
+    "daily.failed": "暂时无法读取日报，请稍后重新打开。",
     "daily.empty": "暂无已生成日报。请点击刷新或访问日报接口生成，页面不会再展示演示内容。",
     "daily.perspectiveLabel": "日报视角",
     "subscriptions.eyebrow": "个性化日报",
@@ -276,6 +278,8 @@ const i18n = {
     "daily.meta": "{model} · {sourceCount} total items{extra}",
     "daily.analyzedMeta": " · {relevantCount} relevant · {eventCount} events",
     "daily.generating": "Loading daily brief...",
+    "daily.background": "The brief is still being generated. Reopen this page in a few minutes.",
+    "daily.failed": "The brief is temporarily unavailable. Reopen this page to try again.",
     "daily.empty": "No generated daily brief yet. Refresh or call the daily API to generate one.",
     "daily.perspectiveLabel": "Daily brief perspective",
     "subscriptions.eyebrow": "Personalized Brief",
@@ -638,6 +642,9 @@ const state = {
   sourceStatus: [],
   dailyReport: null,
   dailyLoading: false,
+  dailyBackground: false,
+  dailyLoadError: false,
+  dailyLoadToken: 0,
   dailyHistory: [],
   dailyDate: null,
   dailyPerspective: getSavedDailyPerspective(),
@@ -1667,7 +1674,9 @@ function renderDaily() {
   dailyReport.innerHTML = `
     <div class="daily-layout">
       <div class="daily-main">
-        <div class="empty">${escapeHtml(t("daily.empty"))}</div>
+        <div class="empty">${escapeHtml(t(state.dailyBackground
+          ? "daily.background"
+          : state.dailyLoadError ? "daily.failed" : "daily.empty"))}</div>
       </div>
       ${historyHtml}
     </div>
@@ -3444,7 +3453,14 @@ async function loadDailyReport({ refresh = false, date } = {}) {
     return;
   }
 
+  const loadToken = ++state.dailyLoadToken;
+  const requestedDate = date || getShanghaiDateString();
+  if (state.dailyReport?.date !== requestedDate) {
+    state.dailyReport = null;
+  }
   state.dailyLoading = true;
+  state.dailyBackground = false;
+  state.dailyLoadError = false;
   state.departmentDailyReports = [];
   state.departmentDailyLoaded = false;
   state.departmentDailyMissingSync = false;
@@ -3458,26 +3474,49 @@ async function loadDailyReport({ refresh = false, date } = {}) {
     if (refresh) params.set("refresh", "1");
     if (date) params.set("date", date);
     if (state.language === "en") params.set("lang", "en");
-    const qs = params.toString();
-    const response = await fetch(`/api/daily${qs ? `?${qs}` : ""}`, {
-      headers: { accept: "application/json" },
-    });
+    // 首次请求可启动生成，后续请求只查状态。切换日期或语言后忽略旧请求。
+    for (let attempt = 0; loadToken === state.dailyLoadToken; attempt += 1) {
+      const qs = params.toString();
+      const response = await fetch(`/api/daily${qs ? `?${qs}` : ""}`, {
+        headers: { accept: "application/json" },
+      });
+      const data = await response.json();
+      if (loadToken !== state.dailyLoadToken) return;
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
+      if (response.status !== 202) {
+        if (!response.ok || !data.report) throw new Error(`HTTP ${response.status}`);
+        state.dailyReport = data.report;
+        state.dailyDate = data.report.date || requestedDate;
+        state.dailyBackground = false;
+        if (attempt > 0) loadDailyHistory();
+        break;
+      }
+
+      state.dailyReport = null;
+      state.dailyDate = data.date || requestedDate;
+      state.dailyBackground = true;
+      renderContent();
+      if (attempt >= 60 || state.view !== "daily") return;
+      params.delete("refresh");
+      params.set("status", "1");
+      params.set("date", state.dailyDate);
+      await new Promise((resolve) => window.setTimeout(resolve, 5000));
+      if (state.view !== "daily") return;
     }
-
-    const data = await response.json();
-    state.dailyReport = data.report || null;
-    state.dailyDate = data.report?.date || date || null;
   } catch {
-    state.dailyReport = null;
+    if (loadToken === state.dailyLoadToken) {
+      state.dailyReport = null;
+      state.dailyBackground = false;
+      state.dailyLoadError = true;
+    }
   } finally {
-    state.dailyLoading = false;
-    renderContent();
+    if (loadToken === state.dailyLoadToken) {
+      state.dailyLoading = false;
+      renderContent();
+    }
   }
 
-  if (state.ssoUserId && state.dailyReport) {
+  if (loadToken === state.dailyLoadToken && state.ssoUserId && state.dailyReport) {
     loadDepartmentDaily({ date: state.dailyDate || date });
     loadPersonalDaily({ date: state.dailyDate || date });
   }
