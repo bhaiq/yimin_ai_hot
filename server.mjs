@@ -310,7 +310,7 @@ function getBoundedConfigNumber(value, fallback, minimum, maximum) {
 
 const firecrawlConfig = {
   apiKeys: getFirecrawlApiKeys(),
-  baseUrl: "https://api.firecrawl.dev/v1",
+  baseUrl: "https://api.firecrawl.dev/v2",
   requestsPerMinute: getBoundedConfigNumber(
     process.env.FIRECRAWL_REQUESTS_PER_MINUTE,
     8,
@@ -8548,7 +8548,8 @@ async function fetchWithFirecrawl(url) {
             "Content-Type": "application/json",
             Authorization: `Bearer ${apiKey}`,
           },
-          body: JSON.stringify({ url, formats: ["markdown"] }),
+          // 沿用 v1 的 24 小时缓存窗口，避免 v2 默认缓存延长到 48 小时。
+          body: JSON.stringify({ url, formats: ["markdown"], maxAge: 24 * 60 * 60 * 1000 }),
         });
 
         const responseText = await response.text();
